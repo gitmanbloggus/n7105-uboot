@@ -1,0 +1,358 @@
+diff --git a/Makefile b/Makefile
+index a376d41d..9a4d1f8b 100644
+--- a/Makefile
++++ b/Makefile
+@@ -273,7 +273,7 @@ CONFIG_SHELL := $(shell if [ -x "$$BASH" ]; then echo $$BASH; \
+ 
+ HOSTCC       = cc
+ HOSTCXX      = c++
+-HOSTCFLAGS   = -Wall -Wstrict-prototypes -O2 -fomit-frame-pointer \
++HOSTCFLAGS   = -Wall -Wstrict-prototypes -O2 -fomit-frame-pointer -fcommon \
+ 		$(if $(CONFIG_TOOLS_DEBUG),-g)
+ HOSTCXXFLAGS = -O2
+ 
+diff --git a/arch/arm/lib/memcpy.S b/arch/arm/lib/memcpy.S
+index f7fb7723..eee7a219 100644
+--- a/arch/arm/lib/memcpy.S
++++ b/arch/arm/lib/memcpy.S
+@@ -210,7 +210,7 @@ ENTRY(memcpy)
+ 		orr	r9, r9, ip, lspush #\push
+ 		mov	ip, ip, lspull #\pull
+ 		orr	ip, ip, lr, lspush #\push
+-		str8w	r0, r3, r4, r5, r6, r7, r8, r9, ip, , abort=19f
++		str8w	r0, r3, r4, r5, r6, r7, r8, r9, ip, abort=19f
+ 		bge	12b
+ 	PLD(	cmn	r2, #96			)
+ 	PLD(	bge	13b			)
+diff --git a/arch/arm/lib/relocate.S b/arch/arm/lib/relocate.S
+index e5f7267b..60f29bdc 100644
+--- a/arch/arm/lib/relocate.S
++++ b/arch/arm/lib/relocate.S
+@@ -23,9 +23,8 @@
+  */
+ 
+ 	.section	.text.relocate_vectors,"ax",%progbits
+-	.weak		relocate_vectors
+ 
+-ENTRY(relocate_vectors)
++WEAK(relocate_vectors)
+ 
+ #ifdef CONFIG_CPU_V7M
+ 	/*
+diff --git a/board/samsung/common/board.c b/board/samsung/common/board.c
+index 792bd9c5..af9ddec8 100644
+--- a/board/samsung/common/board.c
++++ b/board/samsung/common/board.c
+@@ -10,6 +10,7 @@
+ #include <fdtdec.h>
+ #include <init.h>
+ #include <spi.h>
++#include <stdio_dev.h>
+ #include <tmu.h>
+ #include <netdev.h>
+ #include <asm/io.h>
+@@ -106,6 +107,17 @@ int dram_init(void)
+ 	unsigned int i;
+ 	unsigned long addr;
+ 
++#ifdef CONFIG_MIDAS_CHAINLOAD
++	/*
++	 * S-Boot already initialized DRAM and loaded us into it. Probing with
++	 * get_ram_size() would write over our own image at 0x40008000 (a
++	 * power-of-two offset from the RAM base). Use the 1 GiB window that
++	 * SPL/Normal U-Boot uses for relocation; the DT still describes 2 GiB.
++	 */
++	gd->ram_size = CONFIG_NR_DRAM_BANKS * SDRAM_BANK_SIZE;
++	return 0;
++#endif
++
+ 	for (i = 0; i < CONFIG_NR_DRAM_BANKS; i++) {
+ 		addr = CONFIG_SYS_SDRAM_BASE + (i * SDRAM_BANK_SIZE);
+ 		gd->ram_size += get_ram_size((long *)addr, SDRAM_BANK_SIZE);
+@@ -118,6 +130,15 @@ int dram_init_banksize(void)
+ 	unsigned int i;
+ 	unsigned long addr, size;
+ 
++#ifdef CONFIG_MIDAS_CHAINLOAD
++	for (i = 0; i < CONFIG_NR_DRAM_BANKS; i++) {
++		gd->bd->bi_dram[i].start =
++			CONFIG_SYS_SDRAM_BASE + (i * SDRAM_BANK_SIZE);
++		gd->bd->bi_dram[i].size = SDRAM_BANK_SIZE;
++	}
++	return 0;
++#endif
++
+ 	for (i = 0; i < CONFIG_NR_DRAM_BANKS; i++) {
+ 		addr = CONFIG_SYS_SDRAM_BASE + (i * SDRAM_BANK_SIZE);
+ 		size = get_ram_size((long *)addr, SDRAM_BANK_SIZE);
+diff --git a/board/samsung/midas/Kconfig b/board/samsung/midas/Kconfig
+index f40bb7af..72e13e6b 100644
+--- a/board/samsung/midas/Kconfig
++++ b/board/samsung/midas/Kconfig
+@@ -11,4 +11,12 @@ config SYS_VENDOR
+ config SYS_CONFIG_NAME
+ 	default "midas"
+ 
++config MIDAS_CHAINLOAD
++	bool "Chainload U-Boot from Samsung S-Boot boot/recovery image"
++	help
++	  Build U-Boot to be loaded as the kernel of a Samsung Android boot
++	  image at CONFIG_SYS_TEXT_BASE instead of by the in-boot0 SPL.
++	  S-Boot has already initialized clocks and DRAM, so skip the DRAM
++	  size probe (it would write over the running image at 0x40008000).
++
+ endif
+diff --git a/board/samsung/midas/midas.c b/board/samsung/midas/midas.c
+index 99aebb7d..c7489f3b 100644
+--- a/board/samsung/midas/midas.c
++++ b/board/samsung/midas/midas.c
+@@ -504,6 +504,19 @@ int exynos_late_init(void)
+ 	if (mode == MODE_NONE)
+ 		mode = midas_check_keycombo();
+ 
++	init_overlays();
++
++#ifdef CONFIG_MIDAS_CHAINLOAD
++	/*
++	 * Bring-up: chainloaded U-Boot always starts the USB fastboot server.
++	 * Skip the battery/charger wait and any eMMC modifications.
++	 */
++	printf("Chainload boot: entering fastboot mode\n");
++	midas_led_action(LED_BLUE, LEDST_ON);
++	env_set("bootcmd", "run fastboot");
++	env_set("bootmode", "fastboot");
++	return 0;
++#else
+ 	enum battery_boot_mode bat_state = midas_check_battery();
+ 	if (bat_state == BATTERY_ABORT) {
+ 		/* release PS_HOLD - turn off board */
+@@ -512,8 +525,6 @@ int exynos_late_init(void)
+ 		env_set("bootmode", "lpm");
+ 	}
+ 
+-	init_overlays();
+-
+ 	switch (mode) {
+ 	case MODE_FASTBOOT:
+ 		printf("Activating fastboot mode\n");
+@@ -538,6 +549,7 @@ int exynos_late_init(void)
+ 		printf("Booting normally...\n");
+ 		midas_led_action(LED_GREEN | LED_RED, LEDST_ON);
+ 	}
++#endif
+ 
+ 	return 0;
+ }
+diff --git a/configs/midas_chain_defconfig b/configs/midas_chain_defconfig
+new file mode 100644
+index 00000000..889962db
+--- /dev/null
++++ b/configs/midas_chain_defconfig
+@@ -0,0 +1,105 @@
++CONFIG_ARM=y
++CONFIG_ARCH_CPU_INIT=y
++# CONFIG_SYS_THUMB_BUILD is not set
++CONFIG_ARCH_EXYNOS=y
++CONFIG_SYS_TEXT_BASE=0x40008000
++CONFIG_ARCH_EXYNOS4=y
++CONFIG_TARGET_MIDAS=y
++CONFIG_MIDAS_CHAINLOAD=y
++CONFIG_SPL_GPIO_SUPPORT=y
++CONFIG_SPL_LIBCOMMON_SUPPORT=y
++CONFIG_SPL_LIBGENERIC_SUPPORT=y
++CONFIG_SPL_SERIAL_SUPPORT=y
++CONFIG_ENV_SIZE=0x7e00
++CONFIG_ENV_OFFSET=0x5000
++# CONFIG_ENV_IS_IN_MMC is not set
++CONFIG_ENV_IS_NOWHERE=y
++CONFIG_SPL=y
++CONFIG_DEBUG_UART_BASE=0x13820000
++CONFIG_DEBUG_UART_CLOCK=80000000
++CONFIG_DEBUG_UART=y
++CONFIG_SPL_TEXT_BASE=0x02023400
++CONFIG_LOCALVERSION="-midas-chain"
++CONFIG_DISTRO_DEFAULTS=y
++CONFIG_FIT=y
++CONFIG_FIT_BEST_MATCH=y
++CONFIG_SD_BOOT=y
++CONFIG_BOOTDELAY=1
++# CONFIG_USE_BOOTCOMMAND is not set
++CONFIG_CONSOLE_MUX=y
++CONFIG_SYS_CONSOLE_INFO_QUIET=y
++# CONFIG_SPL_FRAMEWORK is not set
++# CONFIG_SPL_RAW_IMAGE_SUPPORT is not set
++# CONFIG_SPL_LEGACY_IMAGE_SUPPORT is not set
++CONFIG_CMD_NVEDIT_EFI=y
++CONFIG_CMD_CLK=y
++CONFIG_CMD_DFU=y
++CONFIG_CMD_GPIO=y
++CONFIG_CMD_GPT=y
++# CONFIG_RANDOM_UUID is not set
++CONFIG_CMD_I2C=y
++CONFIG_CMD_MMC=y
++CONFIG_CMD_READ=y
++# CONFIG_CMD_SF is not set
++CONFIG_CMD_USB_MASS_STORAGE=y
++CONFIG_CMD_TFTPPUT=y
++CONFIG_CMD_TFTPSRV=y
++# CONFIG_CMD_MII is not set
++CONFIG_CMD_PMIC=y
++CONFIG_CMD_REGULATOR=y
++CONFIG_CMD_LOG=y
++# CONFIG_SPL_DOS_PARTITION is not set
++# CONFIG_ISO_PARTITION is not set
++CONFIG_OF_CONTROL=y
++CONFIG_DEFAULT_DEVICE_TREE="exynos4412-midas"
++CONFIG_OF_LIST="exynos4412-midas exynos4412-i9300 exynos4412-i9305 exynos4412-n7100 exynos4412-n7105"
++CONFIG_MULTI_DTB_FIT=y
++CONFIG_NETCONSOLE=y
++# CONFIG_BLOCK_CACHE is not set
++CONFIG_DM_EXTCON=y
++CONFIG_DM_EXTCON_MAX77693=y
++CONFIG_USB_FUNCTION_FASTBOOT=y
++CONFIG_FASTBOOT_BUF_ADDR=0x50000000
++CONFIG_FASTBOOT_BUF_SIZE=0x30000000
++# CONFIG_FASTBOOT_FLASH is not set
++CONFIG_DM_I2C_GPIO=y
++CONFIG_SYS_I2C_S3C24X0=y
++CONFIG_LED=y
++CONFIG_LED_AN30259A=y
++# CONFIG_MMC_HW_PARTITIONING is not set
++CONFIG_MMC_DW=y
++CONFIG_MMC_SDHCI=y
++CONFIG_MMC_SDHCI_S5P=y
++# CONFIG_SPI_FLASH is not set
++# CONFIG_NETDEVICES is not set
++CONFIG_PINCTRL=y
++CONFIG_DM_BATTERY=y
++CONFIG_DM_BATTERY_MAX17047=y
++CONFIG_DM_CHARGER=y
++CONFIG_DM_CHARGER_MAX77693=y
++CONFIG_DM_PMIC=y
++# CONFIG_SPL_PMIC_CHILDREN is not set
++CONFIG_DM_PMIC_MAX17047=y
++CONFIG_DM_PMIC_MAX77686=y
++CONFIG_DM_PMIC_MAX77693=y
++CONFIG_DM_REGULATOR=y
++CONFIG_DM_REGULATOR_MAX77686=y
++CONFIG_DM_REGULATOR_MAX77693=y
++CONFIG_DM_REGULATOR_FIXED=y
++CONFIG_CONS_INDEX=2
++CONFIG_DEBUG_UART_S5P=y
++CONFIG_DEBUG_UART_ANNOUNCE=y
++CONFIG_USB=y
++CONFIG_DM_USB=y
++CONFIG_USB_GADGET=y
++CONFIG_USB_GADGET_MANUFACTURER="Samsung"
++CONFIG_USB_GADGET_VENDOR_NUM=0x18d1
++CONFIG_USB_GADGET_PRODUCT_NUM=0x4ee7
++CONFIG_USB_GADGET_DWC2_OTG=y
++CONFIG_USB_ETHER=y
++# CONFIG_SYS_WHITE_ON_BLACK is not set
++# CONFIG_HEXDUMP is not set
++CONFIG_OF_LIBFDT_OVERLAY=y
++CONFIG_SPL_OF_LIBFDT=y
++# CONFIG_EFI_LOADER is not set
++# CONFIG_EFI_LOADER_HII is not set
+diff --git a/configs/midas_defconfig b/configs/midas_defconfig
+index c1881e00..8854c7a3 100644
+--- a/configs/midas_defconfig
++++ b/configs/midas_defconfig
+@@ -99,4 +99,5 @@ CONFIG_USB_ETHER=y
+ # CONFIG_HEXDUMP is not set
+ CONFIG_OF_LIBFDT_OVERLAY=y
+ CONFIG_SPL_OF_LIBFDT=y
++# CONFIG_EFI_LOADER is not set
+ # CONFIG_EFI_LOADER_HII is not set
+diff --git a/include/configs/midas.h b/include/configs/midas.h
+index ed04e7e4..b7fca28f 100644
+--- a/include/configs/midas.h
++++ b/include/configs/midas.h
+@@ -4,6 +4,17 @@
+ #define CONFIG_EXYNOS4
+ 
+ #include <configs/exynos4-common.h>
++
++#ifdef CONFIG_MIDAS_CHAINLOAD
++/*
++ * The mainline zImage has an appended DT with the real 2 GiB Note II memory
++ * layout (0x40000000 + 0x7fc00000). U-Boot's legacy memory tags only describe
++ * its 1 GiB relocation window, and ATAG_DTB_COMPAT would use them to overwrite
++ * the DT memory node. Emit cmdline/initrd tags only and keep the DT's memory.
++ */
++#undef CONFIG_SETUP_MEMORY_TAGS
++#endif
++
+ #ifndef CONFIG_SPL_BUILD
+ #define BOOT_TARGET_DEVICES(func) \
+ 	func(MMC, mmc, 1) \
+@@ -38,7 +49,16 @@
+ #define CONFIG_EXYNOS_SPL
+ #define CONFIG_SPL_STACK 0x02050000
+ #define CONFIG_IRAM_TOP 0x02050000
++#ifdef CONFIG_MIDAS_CHAINLOAD
++/*
++ * S-Boot has already brought up DRAM. Use a scratch area in DRAM for the
++ * pre-relocation stack/early gd instead of assuming S-Boot leaves iRAM usable;
++ * 0x4f000000 is below the fastboot download buffer at 0x50000000.
++ */
++#define CONFIG_SYS_INIT_SP_ADDR 0x4f000000
++#else
+ #define CONFIG_SYS_INIT_SP_ADDR 0x02050000
++#endif
+ #define CONFIG_SPL_MAX_FOOTPRINT ((14 << 10) - 4)
+ 
+ /*
+@@ -68,6 +88,33 @@
+ 
+ #define CONFIG_IPADDR 192.168.168.2
+ 
++#ifdef CONFIG_MIDAS_CHAINLOAD
++/*
++ * Chainload bring-up environment. Runs entirely from RAM: no env storage and
++ * no eMMC write commands (fastboot flash is compiled out in this defconfig).
++ * Boot an Android boot image from RAM with fastboot boot, or read BOOT/RECOVERY
++ * from eMMC for normal/recovery boot once installed.
++ */
++#define CONFIG_EXTRA_ENV_SETTINGS \
++	"kernel_addr_r=0x43000000\0" \
++	"fdt_addr_r=0x49000000\0" \
++	"pxefile_addr_r=0x4b000000\0" \
++	"ramdisk_addr_r=0x50000000\0" \
++	"fitloadaddr=0x50000000\0" \
++	"nc=" \
++		"setenv stdout nc;setenv stdin nc\0" \
++	"bootargs=console=ttySAC2,115200\0" \
++	"machid=eb5\0" \
++	"bootimage=bootm ${fitloadaddr}\0" \
++	"mmcboot=setenv bootmode normal; read mmc 0 BOOT ${fitloadaddr} 0x0 end && run bootimage\0" \
++	"mmcrecovery=setenv bootmode recovery; read mmc 0 RECOVERY ${fitloadaddr} 0x0 end && run bootimage\0" \
++	"autoboot=run mmcboot\0" \
++	"recoveryboot=run mmcrecovery\0" \
++	"fastboot_bootcmd=run bootimage\0" \
++	"fastboot=mw ${fitloadaddr} 0x0 0x100; fastboot -l ${fitloadaddr} 0; run autoboot\0"
++#else
++#define MIDAS_FASTBOOT_BOOTCMD \
++	"fastboot_bootcmd=if fdt addr ${fitloadaddr}; then; else; setexpr fitloadaddr ${fitloadaddr} + 0x800; fdt addr ${fitloadaddr}; fi; run bootimage\0"
+ #define CONFIG_EXTRA_ENV_SETTINGS \
+ 	"kernel_addr_r=0x43000000\0" \
+ 	"fdt_addr_r=0x49000000\0" \
+@@ -95,7 +142,7 @@
+ 	"autoboot=run mmcboot\0" /* Run on normal boot */ \
+ 	"recoveryboot=run mmcrecovery\0" /* Run on recovery keycombo/INFORM3 value */ \
+ 	/* fastboot may have wrapped our FIT image in an Android boot.img, which means the FIT will be one page (2048 bytes by default) past ${fitloadaddr} */ \
+-	"fastboot_bootcmd=if fdt addr ${fitloadaddr}; then; else; setexpr fitloadaddr ${fitloadaddr} + 0x800; fdt addr ${fitloadaddr}; fi; run bootimage\0" \
++	MIDAS_FASTBOOT_BOOTCMD \
+ 	"fastboot=mw ${fitloadaddr} 0x0 0x100; fastboot -l ${fitloadaddr} 0; run autoboot\0" /* Run on fastboot keycombo/INFORM3 value */ \
+ 	"readsb20=setexpr.l h01 *0x50001fb0 && setexpr.l h02 *0x50001fb4 && setexpr.l h03 *0x50001fb8\0" /* In a valid BL1, this will be "SB20_CONTEXT" */ \
+ 	"checksb20=test ${h01} = 30324253 && test ${h02} = 4e4f435f && test ${h03} = 54584554\0" \
+@@ -107,7 +154,8 @@
+ 	"bootargs=console=ttySAC2,115200\0" \
+ 	"readfitbootargs=fdt addr ${fitloadaddr}; fdt get value newargs / cmdline && setenv bootargs ${bootargs} ${newargs}\0" \
+ 	"setbootargs=run readfitbootargs; setenv bootargs ${bootargs} androidboot.mode=${bootmode} androidboot.revision=${board_rev} androidboot.serialno=${serial#}\0" \
+-	"machid=eb5\0" \
++	"machid=eb5\0"
++#endif
+ 
+ #include <linux/sizes.h>
+ 

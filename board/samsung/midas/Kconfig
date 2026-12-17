@@ -1,0 +1,22 @@
+if TARGET_MIDAS
+
+config SYS_BOARD
+	default "midas"
+	help
+		Samsung Mobile's "midas" smartphone family based on Exynos 4412 support
+
+config SYS_VENDOR
+	default "samsung"
+
+config SYS_CONFIG_NAME
+	default "midas"
+
+config MIDAS_CHAINLOAD
+	bool "Chainload U-Boot from Samsung S-Boot boot/recovery image"
+	help
+	  Build U-Boot to be loaded as the kernel of a Samsung Android boot
+	  image at CONFIG_SYS_TEXT_BASE instead of by the in-boot0 SPL.
+	  S-Boot has already initialized clocks and DRAM, so skip the DRAM
+	  size probe (it would write over the running image at 0x40008000).
+
+endif
